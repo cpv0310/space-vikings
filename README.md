@@ -46,3 +46,7 @@ node test/logic.test.js   # headless logic tests — runs the real update() loop
 ```
 
 The render smoke test and the interactive `test/drive*.mjs` CDP drivers are described in `CLAUDE.md`.
+
+## License
+
+[MIT](LICENSE) © Chris Van Dyke

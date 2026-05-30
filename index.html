@@ -1,0 +1,1184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Space Vikings</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  #hud {
+    position: fixed;
+    top: 8px;
+    left: 10px;
+    color: #4f8;
+    font: 12px/1.4 monospace;
+    white-space: pre;
+    pointer-events: none;
+    opacity: 0.75;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"></div>
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Tuning — game-feel constants live here. Adjust freely during design.
+// ---------------------------------------------------------------------------
+const TUNING = {
+  turnRate: 4.0,      // radians per second
+  thrust: 320,        // acceleration (px/s^2) along heading while thrusting
+  drag: 0.6,          // velocity damping per second (0 = none, higher = more)
+  maxSpeed: 520,      // px/s velocity cap
+  shipScale: 14,      // size multiplier for the ship model
+
+  batteryMax: 100,    // full battery charge
+  shieldDrain: 5,     // battery drained per second while shield is on
+  batteryCharge: 2,   // battery regained per second while shield is off
+  shieldRadius: 22,   // shield ring radius around the ship (px)
+  shieldRecharge: 15, // after draining empty, battery must reach this to re-raise
+
+  laserDamage: 30,    // damage per beam-laser shot
+  laserLife: 0.14,    // seconds the beam stays drawn
+
+  torpedoSpeed: 360,  // photon torpedo travel speed (px/s)
+  torpedoTurn: 3.5,   // torpedo homing turn rate (radians/s)
+  torpedoDamage: 150, // damage on impact (one-shots small targets)
+  torpedoLife: 5,     // seconds before a torpedo fizzles out
+  torpedoSparkle: 8,  // sparkle particles drawn per torpedo per frame
+
+  tractorRange: 340,    // max distance the beam can reach to grab a locked item
+  tractorPull: 280,     // px/s an item is drawn toward the ship while beamed
+  tractorCapture: 40,   // distance at which a beamed item is captured
+  tetherDist: 48,       // leash length a towed asteroid trails behind the ship
+  tetherStiffness: 7,   // how firmly a towed asteroid is reeled back to leash
+
+  stationDockRadius: 72, // proximity to the station that triggers auto-dropoff
+  stationSpin: 0.25,     // station rotation (radians/s) — cosmetic
+
+  hullMax: 100,          // player hull integrity
+  shieldHitDrain: 18,    // battery cost when the shield soaks an enemy laser hit
+  homeRepairRate: 5,     // hull points repaired per second while docked at home
+
+  scoreOre: 25,          // points per towed asteroid delivered
+  scoreCargo: 60,        // points per stolen cargo container delivered
+  scorePrisoner: 100,    // points per prisoner delivered (the big bounty)
+
+  spawnInterval: 9,      // seconds between transport spawns
+  maxTransports: 3,      // cap on simultaneous freighters on screen
+  transportSpeed: 70,    // px/s a freighter cruises across the map
+  transportHp: 120,      // freighter hull
+  escortChance: 0.5,     // fraction of transports escorted by a police ship
+
+  policeHp: 80,          // police ship hull
+  policeSpeed: 130,      // px/s police chase speed
+  policeTurn: 2.6,       // police turn rate (radians/s)
+  policeStandoff: 170,   // distance police try to hold from the player
+  policeEngageRange: 360,// distance at which police open fire
+  policeLaserRange: 400, // max police beam reach
+  policeLaserDamage: 12, // hull damage per police beam hit
+  policeFireCooldown: 1.4, // seconds between police shots
+
+  minimapSize: 150,      // minimap square edge length (screen px)
+};
+
+// ---------------------------------------------------------------------------
+// World + camera. The play area is a fixed 10×10 grid of cells in world space;
+// the canvas is a window onto it that follows the ship. Entities store world
+// coordinates; rendering translates by the camera before drawing.
+// ---------------------------------------------------------------------------
+const CELL = 1000;             // world units per grid cell (~a screenful)
+const GRID = 10;               // 10 × 10 cells
+const WORLD_W = GRID * CELL;   // 10000
+const WORLD_H = GRID * CELL;
+const camera = { x: 0, y: 0 }; // top-left corner of the view, in world space
+
+function updateCamera() {
+  // center on the ship, but clamp so we never scroll past the world edges
+  camera.x = Math.max(0, Math.min(WORLD_W - viewW(), ship.x - viewW() / 2));
+  camera.y = Math.max(0, Math.min(WORLD_H - viewH(), ship.y - viewH() / 2));
+}
+
+// Ship shape in model space (+x = forward/nose). Closed line loop.
+const SHIP_MODEL = [
+  { x:  1.4, y:  0.0 },  // nose
+  { x: -1.0, y:  0.9 },  // rear right
+  { x: -0.5, y:  0.0 },  // tail notch
+  { x: -1.0, y: -0.9 },  // rear left
+];
+const FLAME_MODEL = [
+  { x: -0.5, y:  0.45 },
+  { x: -1.7, y:  0.0 },
+  { x: -0.5, y: -0.45 },
+];
+// Escape-pod capsule in model space. Closed line loop.
+const POD_MODEL = [
+  { x:  0.0, y: -1.0 },
+  { x:  0.7, y: -0.5 },
+  { x:  0.7, y:  0.5 },
+  { x:  0.0, y:  1.0 },
+  { x: -0.7, y:  0.5 },
+  { x: -0.7, y: -0.5 },
+];
+const POD_SCALE = 11;
+// Cargo container — a crate of stolen freight. Closed line loop.
+const CARGO_MODEL = [
+  { x: -0.9, y: -0.9 },
+  { x:  0.9, y: -0.9 },
+  { x:  0.9, y:  0.9 },
+  { x: -0.9, y:  0.9 },
+];
+const CARGO_SCALE = 10;
+// Unarmed freighter (+x = forward). Blocky hull.
+const TRANSPORT_MODEL = [
+  { x:  1.7, y:  0.0 },
+  { x:  1.1, y:  0.55 },
+  { x: -1.5, y:  0.7 },
+  { x: -1.5, y: -0.7 },
+  { x:  1.1, y: -0.55 },
+];
+const TRANSPORT_SCALE = 15;
+// Police interceptor (+x = forward). Sleek dart.
+const POLICE_MODEL = [
+  { x:  1.6, y:  0.0 },
+  { x: -0.7, y:  0.55 },
+  { x: -0.3, y:  0.0 },
+  { x: -0.7, y: -0.55 },
+];
+const POLICE_SCALE = 12;
+
+// ---------------------------------------------------------------------------
+// Canvas setup
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const hud = document.getElementById("hud");
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+function viewW() { return window.innerWidth; }
+function viewH() { return window.innerHeight; }
+
+// Deterministic-ish PRNG seeded per object so shapes are stable across frames.
+function rand() { return Math.random(); }
+
+// ---------------------------------------------------------------------------
+// Input
+//   Arrow keys (held)  -> flight + shield
+//   Letter keys (edge) -> targeting + weapons
+// ---------------------------------------------------------------------------
+const keys = Object.create(null);
+const HELD = { ArrowLeft: true, ArrowRight: true, ArrowUp: true, ArrowDown: true };
+const DISCRETE = { KeyA: true, KeyD: true, KeyW: true, KeyS: true, KeyX: true, KeyQ: true };
+
+window.addEventListener("keydown", (e) => {
+  if (HELD[e.code]) {
+    keys[e.code] = true;
+    e.preventDefault();
+  } else if (DISCRETE[e.code]) {
+    e.preventDefault();
+    if (e.repeat) return;            // one action per physical press
+    if (e.code === "KeyA") cycleTarget(-1);
+    else if (e.code === "KeyD") cycleTarget(1);
+    else if (e.code === "KeyQ") targetClosestHostile();
+    else if (e.code === "KeyW") fireLaser();
+    else if (e.code === "KeyS") fireTorpedo();
+    else if (e.code === "KeyX") toggleTractor();
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if (HELD[e.code]) { keys[e.code] = false; e.preventDefault(); }
+});
+
+function turnInput()   { return (keys.ArrowLeft ? -1 : 0) + (keys.ArrowRight ? 1 : 0); }
+function thrustInput() { return keys.ArrowUp ? 1 : 0; }
+function shieldInput() { return !!keys.ArrowDown; }
+
+// ---------------------------------------------------------------------------
+// Ship state
+// ---------------------------------------------------------------------------
+const ship = {
+  x: 0, y: 0,
+  vx: 0, vy: 0,
+  angle: -Math.PI / 2,
+  thrusting: false,
+  shielding: false,
+  shieldLockout: false,
+  battery: TUNING.batteryMax,
+  hull: TUNING.hullMax, // hull integrity; police lasers chip this away
+  deaths: 0,           // times the ship has been blown up
+  tractor: null,       // item currently being pulled in by the beam (or null)
+  towed: null,         // asteroid tethered/trailing behind the ship (or null)
+  prisoners: 0,        // escape-pod occupants stored in the cargo module
+  cargo: 0,            // stolen cargo containers stored in the hold
+  delivered: { ore: 0, cargo: 0, prisoners: 0 }, // banked at the station
+  score: 0,            // total points earned from delivered loot
+};
+
+function resetShip() {
+  ship.x = WORLD_W / 2;   // start at the central station (world center)
+  ship.y = WORLD_H / 2;
+  ship.vx = 0;
+  ship.vy = 0;
+  ship.angle = -Math.PI / 2;
+  ship.battery = TUNING.batteryMax;
+  ship.hull = TUNING.hullMax;
+  ship.deaths = 0;
+  ship.shieldLockout = false;
+  ship.tractor = null;
+  ship.towed = null;
+  ship.prisoners = 0;
+  ship.cargo = 0;
+  ship.delivered = { ore: 0, cargo: 0, prisoners: 0 };
+  ship.score = 0;
+}
+resetShip();
+
+// Respawn after the hull is breached: explode, lose the un-delivered haul
+// (banked deliveries are safe), and recover at center. Not a full reset —
+// the score persists across deaths.
+function killPlayer() {
+  explosions.push({ x: ship.x, y: ship.y, r: 28, life: 0, maxLife: 0.6 });
+  ship.tractor = null;
+  ship.towed = null;
+  ship.prisoners = 0;
+  ship.cargo = 0;
+  ship.x = WORLD_W / 2;   // respawn at the central station
+  ship.y = WORLD_H / 2;
+  ship.vx = 0; ship.vy = 0;
+  ship.angle = -Math.PI / 2;
+  ship.hull = TUNING.hullMax;
+  ship.battery = TUNING.batteryMax;
+  ship.shieldLockout = false;
+  ship.deaths += 1;
+}
+
+function shipNose() {
+  const s = TUNING.shipScale * SHIP_MODEL[0].x;
+  return { x: ship.x + Math.cos(ship.angle) * s, y: ship.y + Math.sin(ship.angle) * s };
+}
+
+// ---------------------------------------------------------------------------
+// Targets (sample objects to fire at)
+// ---------------------------------------------------------------------------
+const targets = [];
+
+function makeAsteroidShape(r) {
+  const n = 9;
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const jitter = 0.7 + rand() * 0.45;     // lumpy radius
+    pts.push({ x: Math.cos(a) * r * jitter, y: Math.sin(a) * r * jitter });
+  }
+  return pts;
+}
+
+function spawnTargets() {
+  targets.length = 0;
+  // Scatter asteroid fields across the world, away from the central spawn.
+  const count = 60;
+  for (let i = 0; i < count; i++) {
+    const r = 14 + rand() * 26;
+    let x, y;
+    do {
+      x = rand() * WORLD_W;
+      y = rand() * WORLD_H;
+    } while (Math.hypot(x - WORLD_W / 2, y - WORLD_H / 2) < 600); // clear the start
+    const hp = Math.round(r * 3.4);
+    targets.push({
+      kind: "asteroid",
+      x, y, r, hp, maxHp: hp, alive: true,
+      angle: rand() * Math.PI * 2,
+      spin: (rand() - 0.5) * 0.8,
+      shape: makeAsteroidShape(r),
+    });
+  }
+  // Escape pods and cargo containers no longer sit pre-placed — they drop from
+  // raided transports (see spawnTransport / dropLoot below).
+}
+spawnTargets();
+
+// Static starfield in world space — gives a sense of motion as the camera pans.
+const stars = [];
+function makeStars() {
+  stars.length = 0;
+  for (let i = 0; i < 900; i++) {
+    stars.push({ x: rand() * WORLD_W, y: rand() * WORLD_H, b: 0.15 + rand() * 0.6 });
+  }
+}
+makeStars();
+
+// ---------------------------------------------------------------------------
+// Loot, transports, and police — the shipping lanes to raid.
+//   - transports: unarmed freighters that cruise across and drop loot when killed
+//   - police: armed escorts that chase the player and fire beam lasers
+//   - pods / cargo: capture-only loot the tractor beam stores in the hold
+// All live in the `targets` array so A/D targeting and weapons reach them.
+// ---------------------------------------------------------------------------
+function scaleShape(model, s) { return model.map(p => ({ x: p.x * s, y: p.y * s })); }
+
+function spawnPod(x, y, count, vx, vy) {
+  targets.push({
+    kind: "pod", x, y, r: POD_SCALE, alive: true, count,  // capture-only: no hp
+    angle: rand() * Math.PI * 2, spin: (rand() - 0.5) * 1.2,
+    vx: (vx || 0) * 0.4 + (rand() - 0.5) * 40,
+    vy: (vy || 0) * 0.4 + (rand() - 0.5) * 40,
+    shape: scaleShape(POD_MODEL, POD_SCALE),
+  });
+}
+
+function spawnCargo(x, y, count, vx, vy) {
+  targets.push({
+    kind: "cargo", x, y, r: CARGO_SCALE + 2, alive: true, count, // capture-only: no hp
+    angle: rand() * Math.PI * 2, spin: (rand() - 0.5) * 0.9,
+    vx: (vx || 0) * 0.4 + (rand() - 0.5) * 40,
+    vy: (vy || 0) * 0.4 + (rand() - 0.5) * 40,
+    shape: scaleShape(CARGO_MODEL, CARGO_SCALE),
+  });
+}
+
+// A killed transport leaves an escape pod and/or a cargo container behind.
+function dropLoot(t) {
+  if (t.loot.pod > 0)   spawnPod(t.x - 8, t.y, t.loot.pod, t.vx, t.vy);
+  if (t.loot.cargo > 0) spawnCargo(t.x + 8, t.y, t.loot.cargo, t.vx, t.vy);
+}
+
+function rollLoot() {
+  const r = rand();
+  const pods  = 1 + ((rand() * 2) | 0);   // 1–2
+  const crates = 1 + ((rand() * 2) | 0);  // 1–2
+  if (r < 0.34) return { pod: pods, cargo: 0 };
+  if (r < 0.67) return { pod: 0, cargo: crates };
+  return { pod: pods, cargo: crates };
+}
+
+function spawnPolice(t) {
+  targets.push({
+    kind: "police",
+    x: t.x - Math.cos(t.angle) * 44, y: t.y - Math.sin(t.angle) * 44,
+    r: 16, angle: t.angle, spin: 0, vx: 0, vy: 0,
+    hp: TUNING.policeHp, maxHp: TUNING.policeHp, alive: true,
+    cool: TUNING.policeFireCooldown * rand(),   // stagger first shot
+    shape: scaleShape(POLICE_MODEL, POLICE_SCALE),
+  });
+}
+
+function spawnTransport() {
+  const liveTransports = targets.filter(t => t.alive && t.kind === "transport").length;
+  if (liveTransports >= TUNING.maxTransports) return;
+  // Enter just off-screen relative to the ship and cruise across the view, so
+  // shipping lanes show up near the player wherever they are in the world.
+  const ring = Math.hypot(viewW(), viewH()) / 2 + 120;
+  const dir = rand() * Math.PI * 2;
+  const x = ship.x + Math.cos(dir) * ring;
+  const y = ship.y + Math.sin(dir) * ring;
+  const ang = dir + Math.PI + (rand() - 0.5) * 0.7;   // head back across the view, skewed
+  const speed = TUNING.transportSpeed * (0.8 + rand() * 0.5);
+  const t = {
+    kind: "transport", x, y, r: 24, angle: ang, spin: 0,
+    vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed,
+    hp: TUNING.transportHp, maxHp: TUNING.transportHp, alive: true,
+    shape: scaleShape(TRANSPORT_MODEL, TRANSPORT_SCALE),
+    loot: rollLoot(),
+  };
+  targets.push(t);
+  if (rand() < TUNING.escortChance) spawnPolice(t);
+}
+
+// ---------------------------------------------------------------------------
+// Space stations — fly within a dock radius to drop off carried cargo. Scattered
+// across the world; all of them appear on the minimap. The first is home base
+// at world center (where the ship spawns).
+// ---------------------------------------------------------------------------
+const stations = [];
+function spawnStations() {
+  stations.length = 0;
+  const defs = [
+    { fx: 0.50, fy: 0.50 },  // home base (ship spawns here)
+    { fx: 0.15, fy: 0.18 },
+    { fx: 0.84, fy: 0.22 },
+    { fx: 0.20, fy: 0.82 },
+    { fx: 0.80, fy: 0.78 },
+  ];
+  for (const d of defs) {
+    stations.push({ x: d.fx * WORLD_W, y: d.fy * WORLD_H, r: TUNING.stationDockRadius, angle: 0 });
+  }
+}
+spawnStations();
+
+// ---------------------------------------------------------------------------
+// Targeting + weapons state
+// ---------------------------------------------------------------------------
+let target = null;          // currently locked target (object reference)
+const beams = [];           // active beam-laser visuals
+const torpedoes = [];       // in-flight photon torpedoes
+const explosions = [];      // destruction effects
+let simTime = 0;            // accumulated sim seconds (drives cosmetic animation)
+let deliveryFlash = 0;      // seconds remaining on the "DELIVERED" HUD flash
+let deliveryGain = 0;       // points earned on the most recent dropoff (for the flash)
+let spawnTimer = 4;         // seconds until the next transport enters
+let autoSpawn = true;       // tests disable this to keep the field deterministic
+
+function getTarget() { return target; }
+function isLoot(t) { return t.kind === "pod" || t.kind === "cargo"; }
+function setAutoSpawn(v) { autoSpawn = v; }
+
+function cycleTarget(dir) {
+  const live = targets.filter(t => t.alive);
+  if (!live.length) { target = null; return; }
+  let i = live.indexOf(target);
+  if (i === -1) i = dir > 0 ? -1 : 0;      // null -> first (next) or last (prev)
+  i = (i + dir + live.length) % live.length;
+  target = live[i];
+}
+
+function isHostile(t) { return t.kind === "transport" || t.kind === "police"; }
+
+// Snap the lock onto the nearest enemy ship (Q). No-op if none are around, so
+// you don't lose a useful lock when the lanes are quiet.
+function targetClosestHostile() {
+  let best = null, bestD = Infinity;
+  for (const t of targets) {
+    if (!t.alive || !isHostile(t)) continue;
+    const d = Math.hypot(t.x - ship.x, t.y - ship.y);
+    if (d < bestD) { bestD = d; best = t; }
+  }
+  if (best) target = best;
+}
+
+function damageTarget(t, dmg) {
+  if (t.hp == null) return;          // loot (pods/cargo) is capture-only, can't be shot
+  t.hp -= dmg;
+  if (t.hp <= 0) {
+    t.alive = false;
+    explosions.push({ x: t.x, y: t.y, r: t.r, life: 0, maxLife: 0.5 });
+    if (t.kind === "transport") dropLoot(t);   // raid the wreck
+    if (target === t) target = null;
+  }
+}
+
+function fireLaser() {
+  if (!target || !target.alive || isLoot(target)) return;  // loot is capture-only
+  const nose = shipNose();
+  beams.push({ x1: nose.x, y1: nose.y, x2: target.x, y2: target.y, life: TUNING.laserLife });
+  damageTarget(target, TUNING.laserDamage);
+}
+
+function fireTorpedo() {
+  if (!target || !target.alive || isLoot(target)) return;  // loot is capture-only
+  const nose = shipNose();
+  torpedoes.push({
+    x: nose.x, y: nose.y,
+    heading: Math.atan2(target.y - nose.y, target.x - nose.x),
+    target: target,
+    lastX: target.x, lastY: target.y,
+    life: 0,
+  });
+}
+
+// Toggle the tractor beam (X). Engages on the locked target if it's in range;
+// pressing again disengages. The grabbed item is held in ship.tractor
+// independently of the lock, so you can retarget while it reels in.
+function toggleTractor() {
+  if (ship.tractor) { ship.tractor = null; return; }   // disengage
+  if (!target || !target.alive) return;                 // nothing locked
+  if (!(target.kind === "asteroid" || isLoot(target))) return; // ships can't be tractored
+  const dx = ship.x - target.x, dy = ship.y - target.y;
+  if (Math.hypot(dx, dy) > TUNING.tractorRange) return; // out of beam range
+  if (target.kind === "asteroid" && ship.towed) return; // already towing one
+  ship.tractor = target;
+}
+
+// ---------------------------------------------------------------------------
+// Simulation (fixed timestep)
+// ---------------------------------------------------------------------------
+function angleDiff(a, b) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+// Unarmed freighter: cruise along its heading; despawn once fully off-screen
+// (it got away). No explosion, no loot — you have to catch it on screen.
+function updateTransport(t, dt) {
+  t.x += t.vx * dt;
+  t.y += t.vy * dt;
+  // despawn once well clear of the ship's view (it got away)
+  const lim = Math.hypot(viewW(), viewH()) / 2 + 260;
+  if (Math.hypot(t.x - ship.x, t.y - ship.y) > lim) t.alive = false;
+}
+
+// Police escort: turn toward the player, hold a standoff distance, and fire
+// beam lasers on a cooldown when in range and roughly on target.
+function updatePolice(p, dt) {
+  const dx = ship.x - p.x, dy = ship.y - p.y;
+  const dist = Math.hypot(dx, dy) || 1e-6;
+  const aim = angleDiff(p.angle, Math.atan2(dy, dx));
+  const maxTurn = TUNING.policeTurn * dt;
+  p.angle += Math.max(-maxTurn, Math.min(maxTurn, aim));
+
+  // close in, but back off if we're inside the standoff bubble
+  const speed = dist < TUNING.policeStandoff ? -TUNING.policeSpeed * 0.45 : TUNING.policeSpeed;
+  p.x += Math.cos(p.angle) * speed * dt;
+  p.y += Math.sin(p.angle) * speed * dt;
+
+  p.cool -= dt;
+  if (p.cool <= 0 && dist <= TUNING.policeEngageRange && Math.abs(aim) < 0.5) {
+    policeFire(p);
+    p.cool = TUNING.policeFireCooldown;
+  }
+  // give up the chase once hopelessly far behind
+  if (dist > Math.hypot(viewW(), viewH()) / 2 + 500) p.alive = false;
+}
+
+// A police beam hit: absorbed by a raised shield (extra battery cost), else it
+// bites into the hull. Hull at zero blows up the ship.
+function policeFire(p) {
+  beams.push({ x1: p.x, y1: p.y, x2: ship.x, y2: ship.y, life: TUNING.laserLife, hostile: true });
+  if (ship.shielding) {
+    ship.battery = Math.max(0, ship.battery - TUNING.shieldHitDrain);
+    if (ship.battery <= 0) { ship.battery = 0; ship.shieldLockout = true; }
+  } else {
+    ship.hull -= TUNING.policeLaserDamage;
+    if (ship.hull <= 0) { ship.hull = 0; killPlayer(); }
+  }
+}
+
+function update(dt) {
+  simTime += dt;
+  if (deliveryFlash > 0) deliveryFlash = Math.max(0, deliveryFlash - dt);
+
+  // --- spawn transports into the lanes ---
+  if (autoSpawn) {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) { spawnTransport(); spawnTimer = TUNING.spawnInterval; }
+  }
+
+  // --- flight ---
+  ship.angle += turnInput() * TUNING.turnRate * dt;
+
+  // --- shield + battery ---
+  ship.shielding = shieldInput() && ship.battery > 0 && !ship.shieldLockout;
+  if (ship.shielding) {
+    ship.battery -= TUNING.shieldDrain * dt;
+    if (ship.battery <= 0) { ship.battery = 0; ship.shieldLockout = true; }
+  } else {
+    ship.battery += TUNING.batteryCharge * dt;
+    if (ship.battery > TUNING.batteryMax) ship.battery = TUNING.batteryMax;
+    if (ship.shieldLockout && ship.battery >= TUNING.shieldRecharge) ship.shieldLockout = false;
+  }
+
+  ship.thrusting = thrustInput() > 0;
+  if (ship.thrusting) {
+    ship.vx += Math.cos(ship.angle) * TUNING.thrust * dt;
+    ship.vy += Math.sin(ship.angle) * TUNING.thrust * dt;
+  }
+
+  const damp = Math.max(0, 1 - TUNING.drag * dt);
+  ship.vx *= damp;
+  ship.vy *= damp;
+
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (speed > TUNING.maxSpeed) {
+    const s = TUNING.maxSpeed / speed;
+    ship.vx *= s; ship.vy *= s;
+  }
+
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+
+  // world is bounded — clamp at the edges and kill velocity into the wall
+  if (ship.x < 0) { ship.x = 0; if (ship.vx < 0) ship.vx = 0; }
+  else if (ship.x > WORLD_W) { ship.x = WORLD_W; if (ship.vx > 0) ship.vx = 0; }
+  if (ship.y < 0) { ship.y = 0; if (ship.vy < 0) ship.vy = 0; }
+  else if (ship.y > WORLD_H) { ship.y = WORLD_H; if (ship.vy > 0) ship.vy = 0; }
+
+  // drop a destroyed lock
+  if (target && !target.alive) target = null;
+
+  // --- entities: ships move + act, loot drifts, asteroids spin ---
+  for (const t of targets) {
+    if (!t.alive) continue;
+    t.angle += (t.spin || 0) * dt;
+    if (t.kind === "transport") updateTransport(t, dt);
+    else if (t.kind === "police") updatePolice(t, dt);
+    else if (t.vx !== undefined && t !== ship.tractor) {  // drifting loot
+      t.x += t.vx * dt;
+      t.y += t.vy * dt;
+      const d = Math.max(0, 1 - 1.2 * dt);
+      t.vx *= d; t.vy *= d;
+    }
+  }
+
+  // --- beams fade ---
+  for (let i = beams.length - 1; i >= 0; i--) {
+    beams[i].life -= dt;
+    if (beams[i].life <= 0) beams.splice(i, 1);
+  }
+
+  // --- torpedoes home + collide ---
+  for (let i = torpedoes.length - 1; i >= 0; i--) {
+    const tp = torpedoes[i];
+    tp.life += dt;
+
+    let tx = tp.lastX, ty = tp.lastY;
+    if (tp.target && tp.target.alive) { tx = tp.target.x; ty = tp.target.y; tp.lastX = tx; tp.lastY = ty; }
+
+    const want = Math.atan2(ty - tp.y, tx - tp.x);
+    const d = angleDiff(tp.heading, want);
+    const maxTurn = TUNING.torpedoTurn * dt;
+    tp.heading += Math.max(-maxTurn, Math.min(maxTurn, d));
+    tp.x += Math.cos(tp.heading) * TUNING.torpedoSpeed * dt;
+    tp.y += Math.sin(tp.heading) * TUNING.torpedoSpeed * dt;
+
+    const hitR = (tp.target && tp.target.alive) ? tp.target.r : 8;
+    const dist = Math.hypot(tx - tp.x, ty - tp.y);
+    if (dist <= hitR) {
+      if (tp.target && tp.target.alive) damageTarget(tp.target, TUNING.torpedoDamage);
+      explosions.push({ x: tp.x, y: tp.y, r: 14, life: 0, maxLife: 0.4 });
+      torpedoes.splice(i, 1);
+    } else if (tp.life >= TUNING.torpedoLife) {
+      torpedoes.splice(i, 1);
+    }
+  }
+
+  // --- explosions age out ---
+  for (let i = explosions.length - 1; i >= 0; i--) {
+    explosions[i].life += dt;
+    if (explosions[i].life >= explosions[i].maxLife) explosions.splice(i, 1);
+  }
+
+  // --- tractor beam: reel a grabbed item toward the ship, then capture it ---
+  if (ship.tractor) {
+    const it = ship.tractor;
+    const dx = ship.x - it.x, dy = ship.y - it.y;
+    const dist = Math.hypot(dx, dy) || 1e-6;
+    if (!it.alive || dist > TUNING.tractorRange + 120) {
+      ship.tractor = null;                       // destroyed or yanked out of reach
+    } else if (dist <= TUNING.tractorCapture) {
+      if (it.kind === "pod") {
+        ship.prisoners += it.count || 1;         // pod stored as prisoner(s)
+        it.alive = false;
+        if (target === it) target = null;
+      } else if (it.kind === "cargo") {
+        ship.cargo += it.count || 1;             // crate stored in the hold
+        it.alive = false;
+        if (target === it) target = null;
+      } else {
+        ship.towed = it;                         // asteroid tethered for towing
+        it.tethered = true;
+      }
+      ship.tractor = null;                       // beam releases once captured
+    } else {
+      const step = Math.min(dist - TUNING.tractorCapture * 0.5, TUNING.tractorPull * dt);
+      it.x += (dx / dist) * step;
+      it.y += (dy / dist) * step;
+    }
+  }
+
+  // --- towed asteroid trails the ship on an elastic leash ---
+  if (ship.towed) {
+    const a = ship.towed;
+    if (!a.alive) {
+      ship.towed = null;
+    } else {
+      const dx = a.x - ship.x, dy = a.y - ship.y;
+      const d = Math.hypot(dx, dy) || 1e-6;
+      if (d > TUNING.tetherDist) {
+        const reel = Math.min(1, TUNING.tetherStiffness * dt) * (d - TUNING.tetherDist);
+        a.x -= (dx / d) * reel;
+        a.y -= (dy / d) * reel;
+      }
+    }
+  }
+
+  // --- stations: spin + auto-dropoff when docked at any of them ---
+  let docked = null;
+  for (const s of stations) {
+    s.angle += TUNING.stationSpin * dt;
+    if (!docked && Math.hypot(ship.x - s.x, ship.y - s.y) <= s.r) docked = s;
+  }
+  // home station (stations[0]) is your dock — it patches the hull while you sit in it
+  ship.repairing = docked === stations[0] && ship.hull < TUNING.hullMax;
+  if (ship.repairing) {
+    ship.hull = Math.min(TUNING.hullMax, ship.hull + TUNING.homeRepairRate * dt);
+  }
+  if (docked) {
+    let gained = 0;
+    if (ship.towed && ship.towed.alive) {
+      ship.delivered.ore += 1;
+      gained += TUNING.scoreOre;
+      ship.towed.alive = false;
+      ship.towed = null;
+    }
+    if (ship.cargo > 0) {
+      ship.delivered.cargo += ship.cargo;
+      gained += ship.cargo * TUNING.scoreCargo;
+      ship.cargo = 0;
+    }
+    if (ship.prisoners > 0) {
+      ship.delivered.prisoners += ship.prisoners;
+      gained += ship.prisoners * TUNING.scorePrisoner;
+      ship.prisoners = 0;
+    }
+    if (gained > 0) {
+      ship.score += gained;
+      deliveryGain = gained;
+      deliveryFlash = 1.6;
+    }
+  }
+
+  // --- reap dead entities so the targets list stays bounded over a long raid ---
+  for (let i = targets.length - 1; i >= 0; i--) if (!targets[i].alive) targets.splice(i, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+function drawModel(model, scale, close) {
+  ctx.beginPath();
+  for (let i = 0; i < model.length; i++) {
+    const px = model[i].x * scale;
+    const py = model[i].y * scale;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  if (close) ctx.closePath();
+  ctx.stroke();
+}
+
+function drawPolygon(pts, close) {
+  ctx.beginPath();
+  for (let i = 0; i < pts.length; i++) {
+    if (i === 0) ctx.moveTo(pts[i].x, pts[i].y); else ctx.lineTo(pts[i].x, pts[i].y);
+  }
+  if (close) ctx.closePath();
+  ctx.stroke();
+}
+
+const ENTITY_COLOR = {
+  asteroid: "#9ab", pod: "#fc6", cargo: "#db8", transport: "#cde", police: "#9bd",
+};
+
+function drawTargets() {
+  for (const t of targets) {
+    if (!t.alive) continue;
+    ctx.save();
+    ctx.translate(t.x, t.y);
+    ctx.rotate(t.angle);
+    ctx.lineWidth = t.kind === "transport" ? 2 : 1.5;
+    ctx.strokeStyle = ENTITY_COLOR[t.kind] || "#9ab";
+    drawPolygon(t.shape, true);
+    if (t.kind === "cargo") {           // crate cross-strut
+      ctx.beginPath();
+      ctx.moveTo(-CARGO_SCALE, 0); ctx.lineTo(CARGO_SCALE, 0);
+      ctx.moveTo(0, -CARGO_SCALE); ctx.lineTo(0, CARGO_SCALE);
+      ctx.stroke();
+    }
+    ctx.restore();
+    if (t.kind === "pod") {
+      // blinking distress beacon, drawn unrotated so it reads as a steady light
+      const blink = Math.sin(simTime * 6) > 0 ? 1 : 0.2;
+      ctx.fillStyle = "rgba(255,70,70," + blink.toFixed(2) + ")";
+      ctx.fillRect(t.x - 1.5, t.y - 1.5, 3, 3);
+    } else if (t.kind === "police") {
+      // alternating red/blue law-enforcement beacon
+      ctx.fillStyle = Math.sin(simTime * 8) > 0 ? "#48f" : "#f44";
+      ctx.fillRect(t.x - 2, t.y - 2, 4, 4);
+    }
+  }
+}
+
+function drawStation(s, label) {
+  const R = s.r * 0.62;
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(s.angle);
+  ctx.strokeStyle = "#6cf";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();                       // outer octagon ring
+  for (let i = 0; i <= 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const px = Math.cos(a) * R, py = Math.sin(a) * R;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+  ctx.strokeRect(-R * 0.3, -R * 0.3, R * 0.6, R * 0.6);  // hub
+  for (let i = 0; i < 4; i++) {                          // spokes
+    const a = (i / 4) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * R * 0.3, Math.sin(a) * R * 0.3);
+    ctx.lineTo(Math.cos(a) * R, Math.sin(a) * R);
+    ctx.stroke();
+  }
+  ctx.restore();
+  // faint dock-radius ring + label (unrotated)
+  ctx.strokeStyle = "rgba(100,200,255,0.18)";
+  ctx.setLineDash([3, 8]);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#6cf";
+  ctx.font = "10px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(label, s.x, s.y - s.r - 6);
+}
+
+function drawStations() {
+  for (let i = 0; i < stations.length; i++) {
+    drawStation(stations[i], i === 0 ? "HOME STATION" : "STATION");
+  }
+}
+
+function drawStarfield() {
+  const m = 30;
+  const x0 = camera.x - m, x1 = camera.x + viewW() + m;
+  const y0 = camera.y - m, y1 = camera.y + viewH() + m;
+  for (const s of stars) {
+    if (s.x < x0 || s.x > x1 || s.y < y0 || s.y > y1) continue;  // cull off-screen
+    ctx.fillStyle = "rgba(180,200,255," + s.b.toFixed(2) + ")";
+    ctx.fillRect(s.x, s.y, 1, 1);
+  }
+}
+
+function drawWorldBounds() {
+  ctx.strokeStyle = "rgba(90,120,170,0.45)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(0, 0, WORLD_W, WORLD_H);
+}
+
+function drawTether() {
+  if (!ship.towed || !ship.towed.alive) return;
+  ctx.strokeStyle = "rgba(160,100,255,0.5)";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 6]);
+  ctx.beginPath();
+  ctx.moveTo(ship.x, ship.y);
+  ctx.lineTo(ship.towed.x, ship.towed.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawTractorBeam() {
+  if (!ship.tractor || !ship.tractor.alive) return;
+  const n = shipNose();
+  const it = ship.tractor;
+  const ang = Math.atan2(it.y - n.y, it.x - n.x);
+  const spread = (it.r || 10) + 4;
+  const flick = 0.5 + 0.4 * Math.abs(Math.sin(simTime * 20));
+  ctx.strokeStyle = "rgba(170,110,255," + flick.toFixed(3) + ")";
+  ctx.lineWidth = 1.5;
+  for (const s of [-1, 1]) {             // two converging edges = a cone
+    ctx.beginPath();
+    ctx.moveTo(n.x, n.y);
+    ctx.lineTo(it.x + Math.cos(ang + Math.PI / 2) * spread * s,
+               it.y + Math.sin(ang + Math.PI / 2) * spread * s);
+    ctx.stroke();
+  }
+  ctx.beginPath();                        // capture ring around the grabbed item
+  ctx.arc(it.x, it.y, spread, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function drawReticle() {
+  if (!target || !target.alive) return;
+  const r = target.r + 10;
+  const enemy = target.kind === "transport" || target.kind === "police";
+  ctx.save();
+  ctx.translate(target.x, target.y);
+  ctx.strokeStyle = enemy ? "#f33" : "#5cf";   // red = enemy ship, cyan = loot/rock
+  ctx.lineWidth = 2;
+  // four corner brackets
+  const arm = r * 0.5;
+  for (const [sx, sy] of [[-1,-1],[1,-1],[1,1],[-1,1]]) {
+    ctx.beginPath();
+    ctx.moveTo(sx * r, sy * r - sy * arm);
+    ctx.lineTo(sx * r, sy * r);
+    ctx.lineTo(sx * r - sx * arm, sy * r);
+    ctx.stroke();
+  }
+  // center tick
+  ctx.beginPath();
+  ctx.moveTo(-4, 0); ctx.lineTo(4, 0);
+  ctx.moveTo(0, -4); ctx.lineTo(0, 4);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawShip() {
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  ctx.rotate(ship.angle);
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "#fff";
+  drawModel(SHIP_MODEL, TUNING.shipScale, true);
+  if (ship.thrusting) {
+    ctx.strokeStyle = "#f84";
+    drawModel(FLAME_MODEL, TUNING.shipScale, false);
+  }
+  if (ship.shielding) {
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(80,180,255,0.85)";
+    ctx.beginPath();
+    ctx.arc(0, 0, TUNING.shieldRadius, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBeams() {
+  for (const b of beams) {
+    const a = Math.max(0, b.life / TUNING.laserLife);
+    const rgb = b.hostile ? "255,80,80" : "120,255,220";   // red = police fire
+    ctx.strokeStyle = "rgba(" + rgb + "," + a.toFixed(3) + ")";
+    ctx.lineWidth = 3.5 * a + 1;
+    ctx.beginPath();
+    ctx.moveTo(b.x1, b.y1);
+    ctx.lineTo(b.x2, b.y2);
+    ctx.stroke();
+  }
+}
+
+function drawSparkle(x, y, baseR, colors) {
+  for (let i = 0; i < TUNING.torpedoSparkle; i++) {
+    const a = rand() * Math.PI * 2;
+    const rr = rand() * baseR;
+    ctx.fillStyle = colors[(rand() * colors.length) | 0];
+    ctx.fillRect(x + Math.cos(a) * rr - 1, y + Math.sin(a) * rr - 1, 2, 2);
+  }
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+}
+
+function drawTorpedoes() {
+  for (const tp of torpedoes) {
+    drawSparkle(tp.x, tp.y, 7, ["#fff", "#8ff", "#4af", "#f8f"]);
+  }
+}
+
+function drawExplosions() {
+  for (const e of explosions) {
+    const frac = e.life / e.maxLife;
+    const rad = e.r * (1 + frac * 2);
+    ctx.strokeStyle = "rgba(255,180,80," + (1 - frac).toFixed(3) + ")";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, rad, 0, Math.PI * 2);
+    ctx.stroke();
+    drawSparkle(e.x, e.y, rad, ["#fd6", "#f84", "#fff"]);
+  }
+}
+
+function drawBattery() {
+  const w = 14, h = 160;
+  const x = viewW() - w - 16;
+  const y = (viewH() - h) / 2;
+  const frac = ship.battery / TUNING.batteryMax;
+  const fill = ship.shieldLockout ? "#a44"
+    : frac > 0.5 ? "#4f8" : frac > 0.2 ? "#fd4" : "#f55";
+
+  ctx.save();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "#456";
+  ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = fill;
+  const fh = h * frac;
+  ctx.fillRect(x, y + (h - fh), w, fh);
+  ctx.fillStyle = "#4f8";
+  ctx.font = "10px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(ship.shieldLockout ? "CHRG" : "SHLD", x + w / 2, y - 6);
+  ctx.fillText(Math.round(ship.battery), x + w / 2, y + h + 14);
+  ctx.restore();
+}
+
+function drawHull() {
+  const w = 14, h = 160;
+  const x = viewW() - w - 16 - 26;   // sits just left of the battery gauge
+  const y = (viewH() - h) / 2;
+  const frac = Math.max(0, ship.hull / TUNING.hullMax);
+  const fill = frac > 0.5 ? "#4f8" : frac > 0.25 ? "#fd4" : "#f55";
+
+  ctx.save();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "#633";
+  ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = fill;
+  const fh = h * frac;
+  ctx.fillRect(x, y + (h - fh), w, fh);
+  ctx.fillStyle = "#f88";
+  ctx.font = "10px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("HULL", x + w / 2, y - 6);
+  ctx.fillText(Math.round(ship.hull), x + w / 2, y + h + 14);
+  ctx.restore();
+}
+
+// Upper-right minimap: the whole 10×10 world scaled down, showing the ship,
+// every station, the current view box, and nearby ships.
+function drawMinimap() {
+  const m = TUNING.minimapSize, pad = 12;
+  const x0 = viewW() - m - pad, y0 = pad;
+  const sx = wx => x0 + (wx / WORLD_W) * m;
+  const sy = wy => y0 + (wy / WORLD_H) * m;
+
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillRect(x0, y0, m, m);
+  ctx.strokeStyle = "#356";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0, y0, m, m);
+
+  ctx.strokeStyle = "rgba(80,140,170,0.18)";   // 10×10 grid
+  for (let i = 1; i < GRID; i++) {
+    const gx = x0 + (m * i) / GRID, gy = y0 + (m * i) / GRID;
+    ctx.beginPath(); ctx.moveTo(gx, y0); ctx.lineTo(gx, y0 + m); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x0, gy); ctx.lineTo(x0 + m, gy); ctx.stroke();
+  }
+
+  // current view box
+  ctx.strokeStyle = "rgba(255,255,255,0.25)";
+  ctx.strokeRect(sx(camera.x), sy(camera.y), (viewW() / WORLD_W) * m, (viewH() / WORLD_H) * m);
+
+  // nearby ships
+  for (const t of targets) {
+    if (!t.alive) continue;
+    if (t.kind === "transport") ctx.fillStyle = "#cde";
+    else if (t.kind === "police") ctx.fillStyle = "#f55";
+    else continue;
+    ctx.fillRect(sx(t.x) - 1, sy(t.y) - 1, 2, 2);
+  }
+
+  // stations (home base brighter)
+  for (let i = 0; i < stations.length; i++) {
+    ctx.fillStyle = i === 0 ? "#9ef" : "#6cf";
+    ctx.fillRect(sx(stations[i].x) - 2, sy(stations[i].y) - 2, 4, 4);
+  }
+
+  // the ship, as a little arrow pointing along its heading
+  ctx.save();
+  ctx.translate(sx(ship.x), sy(ship.y));
+  ctx.rotate(ship.angle);
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.moveTo(4, 0); ctx.lineTo(-3, 2.5); ctx.lineTo(-3, -2.5); ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = "#6cf";
+  ctx.font = "9px monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("MAP 10×10", x0, y0 - 3);
+  ctx.restore();
+}
+
+function render() {
+  ctx.clearRect(0, 0, viewW(), viewH());
+
+  // --- world space: everything below is drawn relative to the camera ---
+  updateCamera();
+  ctx.save();
+  ctx.translate(-camera.x, -camera.y);
+  drawStarfield();
+  drawWorldBounds();
+  drawStations();
+  drawTargets();
+  drawReticle();
+  drawTether();
+  drawTractorBeam();
+  drawBeams();
+  drawTorpedoes();
+  drawExplosions();
+  drawShip();
+  ctx.restore();
+
+  // --- screen space: HUD overlays pinned to the viewport ---
+  drawBattery();
+  drawHull();
+  drawMinimap();
+  hud.textContent = hudText();
+}
+
+function lockLabel() {
+  if (!(target && target.alive)) return "no target";
+  const hp = "  hp " + Math.max(0, Math.round(target.hp)) + "/" + target.maxHp;
+  switch (target.kind) {
+    case "pod":       return "POD LOCKED  " + target.count + " aboard — capture with X";
+    case "cargo":     return "CARGO LOCKED  ×" + target.count + " — capture with X";
+    case "transport": return "TRANSPORT LOCKED" + hp;
+    case "police":    return "POLICE ⚠ LOCKED" + hp;
+    default:          return "ROCK LOCKED" + hp;
+  }
+}
+
+function hudText() {
+  const d = ship.delivered;
+  const beam = ship.tractor ? "ENGAGED ●" : (ship.towed ? "towing ore" : "off");
+  const hold = "cargo " + ship.cargo + "  prisoners " + ship.prisoners +
+    (ship.towed ? "  +ore in tow" : "");
+  const sector = (1 + Math.floor(ship.x / CELL)) + "," + (1 + Math.floor(ship.y / CELL));
+  return "SPACE VIKINGS — raid the lanes    sector " + sector + " of " + GRID + "×" + GRID +
+      "    SCORE " + ship.score + "\n" +
+    "fly: ←/→ ↑ thrust  ↓ shield    combat: A/D cycle  Q nearest  W laser  S torpedo    loot: X tractor\n" +
+    "target: " + lockLabel() + "\n" +
+    "hull: " + Math.round(ship.hull) + "/" + TUNING.hullMax +
+      (ship.repairing ? " ⚕ REPAIRING" : "") +
+      "   hold — " + hold + "   beam: " + beam + "\n" +
+    "delivered — ore " + d.ore + "  cargo " + d.cargo + "  prisoners " + d.prisoners +
+      (ship.deaths ? "   (deaths " + ship.deaths + ")" : "") +
+      (deliveryFlash > 0 ? "    ✓ DELIVERED  +" + deliveryGain : "");
+}
+
+// ---------------------------------------------------------------------------
+// Main loop — rAF render, fixed-step physics via accumulator.
+// ---------------------------------------------------------------------------
+const STEP = 1 / 120;
+const MAX_FRAME = 0.25;
+let acc = 0;
+let last = performance.now();
+
+function frame(now) {
+  let elapsed = (now - last) / 1000;
+  last = now;
+  if (elapsed > MAX_FRAME) elapsed = MAX_FRAME;
+  acc += elapsed;
+  while (acc >= STEP) { update(STEP); acc -= STEP; }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Exposed for the headless logic test harness (test/logic.test.js).
+globalThis.__game = {
+  update, resetShip, killPlayer, ship, TUNING, keys,
+  targets, spawnTargets, cycleTarget, getTarget, damageTarget,
+  fireLaser, fireTorpedo, torpedoes, beams, explosions,
+  toggleTractor, targetClosestHostile, stations, spawnStations,
+  spawnTransport, spawnPolice, spawnPod, spawnCargo, setAutoSpawn,
+  camera, updateCamera, WORLD: { w: WORLD_W, h: WORLD_H, cell: CELL, grid: GRID },
+};
+</script>
+</body>
+</html>

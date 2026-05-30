@@ -34,6 +34,8 @@ The whole game is one file: inline `<script>` in `index.html` (HTML + Canvas 2D,
 
 **Stations & scoring** — there are several stations (`stations[]`); the first is **home** (ship spawns/respawns there, repairs hull). Flying within a station's dock radius **auto-delivers** carried loot and adds to `ship.score` (`scoreOre`/`scoreCargo`/`scorePrisoner` points). All stations bank loot; only home repairs.
 
+**Progression & upgrades** — delivering loot grants `ship.credits` (spendable) alongside lifetime `ship.score` (drives a cosmetic viking `shipRank()`). Credits buy permanent upgrades across four tracks (`UPGRADES` config: `weapon`/`engine`/`shield`/`repair`), each with escalating per-level cost (`upgradeCost`). Keys `1`–`4` buy via `buyUpgradeSlot`; an always-visible bottom-left outfitter panel (`drawUpgradePanel`) shows levels/costs. **Upgrades feed the sim through `eff*()` accessor functions** (`effThrust`, `effLaserDamage`, `effBatteryMax`, `effRepairRate`, `effShieldHitDrain`, …) — `TUNING` stays the un-upgraded baseline; the loop reads the `eff*()` value, never the raw constant, for any upgradable stat. Credits and installed upgrade levels persist through death (`killPlayer`) like score; only a full `resetShip` (new game) wipes them.
+
 **HUD/minimap** — top-left text HUD (sector, score, target, hull, hold, deliveries); right-edge HULL/SHLD gauges; top-right **minimap** showing the whole 10×10 world, the ship, all stations, nearby ships, and the current view box.
 
 ## Code structure (within `index.html`)

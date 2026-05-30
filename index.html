@@ -188,7 +188,8 @@ function rand() { return Math.random(); }
 // ---------------------------------------------------------------------------
 const keys = Object.create(null);
 const HELD = { ArrowLeft: true, ArrowRight: true, ArrowUp: true, ArrowDown: true };
-const DISCRETE = { KeyA: true, KeyD: true, KeyW: true, KeyS: true, KeyX: true, KeyQ: true };
+const DISCRETE = { KeyA: true, KeyD: true, KeyW: true, KeyS: true, KeyX: true, KeyQ: true,
+  Digit1: true, Digit2: true, Digit3: true, Digit4: true };
 
 window.addEventListener("keydown", (e) => {
   if (HELD[e.code]) {
@@ -203,6 +204,10 @@ window.addEventListener("keydown", (e) => {
     else if (e.code === "KeyW") fireLaser();
     else if (e.code === "KeyS") fireTorpedo();
     else if (e.code === "KeyX") toggleTractor();
+    else if (e.code === "Digit1") buyUpgradeSlot(1);
+    else if (e.code === "Digit2") buyUpgradeSlot(2);
+    else if (e.code === "Digit3") buyUpgradeSlot(3);
+    else if (e.code === "Digit4") buyUpgradeSlot(4);
   }
 });
 window.addEventListener("keyup", (e) => {
@@ -231,17 +236,19 @@ const ship = {
   prisoners: 0,        // escape-pod occupants stored in the cargo module
   cargo: 0,            // stolen cargo containers stored in the hold
   delivered: { ore: 0, cargo: 0, prisoners: 0 }, // banked at the station
-  score: 0,            // total points earned from delivered loot
+  score: 0,            // total points earned from delivered loot (lifetime, persists)
+  credits: 0,          // spendable plunder — earned with score, spent on upgrades
+  upgrades: { weapon: 0, engine: 0, shield: 0, repair: 0 }, // installed upgrade levels
 };
 
 function resetShip() {
+  // Full reset (startup / new game): wipes progression too. In-game death uses
+  // killPlayer(), which keeps score, credits, and installed upgrades.
   ship.x = WORLD_W / 2;   // start at the central station (world center)
   ship.y = WORLD_H / 2;
   ship.vx = 0;
   ship.vy = 0;
   ship.angle = -Math.PI / 2;
-  ship.battery = TUNING.batteryMax;
-  ship.hull = TUNING.hullMax;
   ship.deaths = 0;
   ship.shieldLockout = false;
   ship.tractor = null;
@@ -250,8 +257,11 @@ function resetShip() {
   ship.cargo = 0;
   ship.delivered = { ore: 0, cargo: 0, prisoners: 0 };
   ship.score = 0;
+  ship.credits = 0;
+  ship.upgrades = { weapon: 0, engine: 0, shield: 0, repair: 0 };
+  ship.battery = effBatteryMax();   // capacity depends on shield upgrades
+  ship.hull = TUNING.hullMax;
 }
-resetShip();
 
 // Respawn after the hull is breached: explode, lose the un-delivered haul
 // (banked deliveries are safe), and recover at center. Not a full reset —
@@ -267,10 +277,85 @@ function killPlayer() {
   ship.vx = 0; ship.vy = 0;
   ship.angle = -Math.PI / 2;
   ship.hull = TUNING.hullMax;
-  ship.battery = TUNING.batteryMax;
+  ship.battery = effBatteryMax();
   ship.shieldLockout = false;
   ship.deaths += 1;
+  // score, credits, and installed upgrades survive death — only the haul is lost.
 }
+
+// ---------------------------------------------------------------------------
+// Progression — earn credits with score, spend them on permanent ship upgrades.
+// Four tracks (weapons, engines, shields, repair) each have levels; effective-
+// stat accessors below feed the upgraded numbers into the sim so TUNING stays
+// the un-upgraded baseline. Upgrades persist across deaths (see killPlayer).
+// ---------------------------------------------------------------------------
+const UPGRADES = {
+  weapon: { slot: 1, label: "WEAPONS", max: 5, base: 200, growth: 1.7,
+            blurb: "+30% laser & torpedo damage" },
+  engine: { slot: 2, label: "ENGINES", max: 5, base: 180, growth: 1.7,
+            blurb: "+18% thrust, +10% top speed" },
+  shield: { slot: 3, label: "SHIELDS", max: 5, base: 220, growth: 1.7,
+            blurb: "+25 battery, hits cost less" },
+  repair: { slot: 4, label: "REPAIR",  max: 5, base: 160, growth: 1.7,
+            blurb: "+60% dock repair, hull regen" },
+};
+const UPGRADE_BY_SLOT = Object.fromEntries(
+  Object.entries(UPGRADES).map(([k, u]) => [u.slot, k]));
+
+// Cost to buy the NEXT level when currently at `lvl` (lvl 0 → 1 costs base).
+function upgradeCost(key, lvl) {
+  const u = UPGRADES[key];
+  return Math.round(u.base * Math.pow(u.growth, lvl));
+}
+function upLevel(key) { return ship.upgrades[key] || 0; }
+
+// Effective stats = baseline TUNING shifted by installed upgrade levels.
+function effThrust()        { return TUNING.thrust   * (1 + 0.18 * upLevel("engine")); }
+function effMaxSpeed()      { return TUNING.maxSpeed  * (1 + 0.10 * upLevel("engine")); }
+function effLaserDamage()   { return TUNING.laserDamage   * (1 + 0.30 * upLevel("weapon")); }
+function effTorpedoDamage() { return TUNING.torpedoDamage * (1 + 0.30 * upLevel("weapon")); }
+function effRepairRate()    { return TUNING.homeRepairRate * (1 + 0.60 * upLevel("repair")); }
+function effHullRegen()     { return 0.5 * upLevel("repair"); } // passive hull/sec, anywhere
+function effBatteryMax()    { return TUNING.batteryMax + 25 * upLevel("shield"); }
+function effShieldHitDrain(){ return Math.max(5, TUNING.shieldHitDrain - 2.5 * upLevel("shield")); }
+
+// Purchase the next level of an upgrade. Returns true on success; false if the
+// track is maxed or there aren't enough credits.
+function buyUpgrade(key) {
+  const u = UPGRADES[key];
+  if (!u) return false;
+  const lvl = upLevel(key);
+  if (lvl >= u.max) return false;                 // already maxed out
+  const cost = upgradeCost(key, lvl);
+  if (ship.credits < cost) return false;          // can't afford it
+  ship.credits -= cost;
+  ship.upgrades[key] = lvl + 1;
+  if (key === "shield") ship.battery = Math.min(effBatteryMax(), ship.battery + 25); // bonus capacity comes charged
+  upgradeFlash = 1.6;
+  upgradeFlashKey = key;
+  return true;
+}
+function buyUpgradeSlot(slot) {
+  const key = UPGRADE_BY_SLOT[slot];
+  if (key) buyUpgrade(key);
+}
+
+// Viking renown — a cosmetic rank earned from lifetime score.
+const RANKS = [
+  { at: 0,    name: "Deckhand" },
+  { at: 500,  name: "Raider" },
+  { at: 1500, name: "Berserker" },
+  { at: 3500, name: "Jarl" },
+  { at: 7000, name: "Warlord" },
+  { at: 12000, name: "Sea-King" },
+];
+function shipRank() {
+  let r = RANKS[0];
+  for (const cand of RANKS) if (ship.score >= cand.at) r = cand;
+  return r.name;
+}
+
+resetShip();
 
 function shipNose() {
   const s = TUNING.shipScale * SHIP_MODEL[0].x;
@@ -436,6 +521,8 @@ const explosions = [];      // destruction effects
 let simTime = 0;            // accumulated sim seconds (drives cosmetic animation)
 let deliveryFlash = 0;      // seconds remaining on the "DELIVERED" HUD flash
 let deliveryGain = 0;       // points earned on the most recent dropoff (for the flash)
+let upgradeFlash = 0;       // seconds remaining on the "UPGRADE INSTALLED" flash
+let upgradeFlashKey = null; // which track was just upgraded (for the flash)
 let spawnTimer = 4;         // seconds until the next transport enters
 let autoSpawn = true;       // tests disable this to keep the field deterministic
 
@@ -481,7 +568,7 @@ function fireLaser() {
   if (!target || !target.alive || isLoot(target)) return;  // loot is capture-only
   const nose = shipNose();
   beams.push({ x1: nose.x, y1: nose.y, x2: target.x, y2: target.y, life: TUNING.laserLife });
-  damageTarget(target, TUNING.laserDamage);
+  damageTarget(target, effLaserDamage());
 }
 
 function fireTorpedo() {
@@ -557,7 +644,7 @@ function updatePolice(p, dt) {
 function policeFire(p) {
   beams.push({ x1: p.x, y1: p.y, x2: ship.x, y2: ship.y, life: TUNING.laserLife, hostile: true });
   if (ship.shielding) {
-    ship.battery = Math.max(0, ship.battery - TUNING.shieldHitDrain);
+    ship.battery = Math.max(0, ship.battery - effShieldHitDrain());
     if (ship.battery <= 0) { ship.battery = 0; ship.shieldLockout = true; }
   } else {
     ship.hull -= TUNING.policeLaserDamage;
@@ -568,6 +655,7 @@ function policeFire(p) {
 function update(dt) {
   simTime += dt;
   if (deliveryFlash > 0) deliveryFlash = Math.max(0, deliveryFlash - dt);
+  if (upgradeFlash > 0) upgradeFlash = Math.max(0, upgradeFlash - dt);
 
   // --- spawn transports into the lanes ---
   if (autoSpawn) {
@@ -585,23 +673,24 @@ function update(dt) {
     if (ship.battery <= 0) { ship.battery = 0; ship.shieldLockout = true; }
   } else {
     ship.battery += TUNING.batteryCharge * dt;
-    if (ship.battery > TUNING.batteryMax) ship.battery = TUNING.batteryMax;
+    if (ship.battery > effBatteryMax()) ship.battery = effBatteryMax();
     if (ship.shieldLockout && ship.battery >= TUNING.shieldRecharge) ship.shieldLockout = false;
   }
 
   ship.thrusting = thrustInput() > 0;
   if (ship.thrusting) {
-    ship.vx += Math.cos(ship.angle) * TUNING.thrust * dt;
-    ship.vy += Math.sin(ship.angle) * TUNING.thrust * dt;
+    ship.vx += Math.cos(ship.angle) * effThrust() * dt;
+    ship.vy += Math.sin(ship.angle) * effThrust() * dt;
   }
 
   const damp = Math.max(0, 1 - TUNING.drag * dt);
   ship.vx *= damp;
   ship.vy *= damp;
 
+  const maxSpeed = effMaxSpeed();
   const speed = Math.hypot(ship.vx, ship.vy);
-  if (speed > TUNING.maxSpeed) {
-    const s = TUNING.maxSpeed / speed;
+  if (speed > maxSpeed) {
+    const s = maxSpeed / speed;
     ship.vx *= s; ship.vy *= s;
   }
 
@@ -655,7 +744,7 @@ function update(dt) {
     const hitR = (tp.target && tp.target.alive) ? tp.target.r : 8;
     const dist = Math.hypot(tx - tp.x, ty - tp.y);
     if (dist <= hitR) {
-      if (tp.target && tp.target.alive) damageTarget(tp.target, TUNING.torpedoDamage);
+      if (tp.target && tp.target.alive) damageTarget(tp.target, effTorpedoDamage());
       explosions.push({ x: tp.x, y: tp.y, r: 14, life: 0, maxLife: 0.4 });
       torpedoes.splice(i, 1);
     } else if (tp.life >= TUNING.torpedoLife) {
@@ -722,7 +811,11 @@ function update(dt) {
   // home station (stations[0]) is your dock — it patches the hull while you sit in it
   ship.repairing = docked === stations[0] && ship.hull < TUNING.hullMax;
   if (ship.repairing) {
-    ship.hull = Math.min(TUNING.hullMax, ship.hull + TUNING.homeRepairRate * dt);
+    ship.hull = Math.min(TUNING.hullMax, ship.hull + effRepairRate() * dt);
+  } else if (ship.hull < TUNING.hullMax) {
+    // REPAIR upgrade grants slow passive hull regen anywhere in the field
+    const regen = effHullRegen();
+    if (regen > 0) ship.hull = Math.min(TUNING.hullMax, ship.hull + regen * dt);
   }
   if (docked) {
     let gained = 0;
@@ -743,7 +836,8 @@ function update(dt) {
       ship.prisoners = 0;
     }
     if (gained > 0) {
-      ship.score += gained;
+      ship.score += gained;       // lifetime tally (drives rank)
+      ship.credits += gained;     // spendable plunder for upgrades
       deliveryGain = gained;
       deliveryFlash = 1.6;
     }
@@ -995,7 +1089,7 @@ function drawBattery() {
   const w = 14, h = 160;
   const x = viewW() - w - 16;
   const y = (viewH() - h) / 2;
-  const frac = ship.battery / TUNING.batteryMax;
+  const frac = ship.battery / effBatteryMax();
   const fill = ship.shieldLockout ? "#a44"
     : frac > 0.5 ? "#4f8" : frac > 0.2 ? "#fd4" : "#f55";
 
@@ -1033,6 +1127,55 @@ function drawHull() {
   ctx.textAlign = "center";
   ctx.fillText("HULL", x + w / 2, y - 6);
   ctx.fillText(Math.round(ship.hull), x + w / 2, y + h + 14);
+  ctx.restore();
+}
+
+// Lower-left outfitter panel: the four upgrade tracks, their level pips, and the
+// cost of the next level. Press 1–4 to buy when you can afford it. Always visible
+// so the player can see what their plunder is building toward.
+function drawUpgradePanel() {
+  const order = ["weapon", "engine", "shield", "repair"];
+  const rowH = 18, padX = 10, padY = 8;
+  const w = 232, h = padY * 2 + 16 + order.length * rowH;
+  const x0 = 12, y0 = viewH() - h - 12;
+
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillRect(x0, y0, w, h);
+  ctx.strokeStyle = "#356";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0, y0, w, h);
+
+  ctx.textAlign = "left";
+  ctx.font = "11px monospace";
+  ctx.fillStyle = "#fc6";
+  ctx.fillText("OUTFITTER — credits " + ship.credits, x0 + padX, y0 + padY + 11);
+
+  ctx.font = "10px monospace";
+  let y = y0 + padY + 16 + 12;
+  for (const key of order) {
+    const u = UPGRADES[key];
+    const lvl = upLevel(key);
+    const maxed = lvl >= u.max;
+    const cost = maxed ? 0 : upgradeCost(key, lvl);
+    const affordable = !maxed && ship.credits >= cost;
+    const hot = upgradeFlash > 0 && upgradeFlashKey === key;
+
+    // slot number + label
+    ctx.fillStyle = hot ? "#fff" : affordable ? "#6f8" : maxed ? "#6cf" : "#789";
+    ctx.fillText("[" + u.slot + "] " + u.label, x0 + padX, y);
+
+    // level pips
+    let pips = "";
+    for (let i = 0; i < u.max; i++) pips += i < lvl ? "■" : "□";
+    ctx.fillStyle = hot ? "#fff" : "#9cf";
+    ctx.fillText(pips, x0 + padX + 78, y);
+
+    // cost / status
+    ctx.fillStyle = maxed ? "#6cf" : affordable ? "#6f8" : "#a66";
+    ctx.fillText(maxed ? "MAX" : (cost + " cr"), x0 + padX + 168, y);
+    y += rowH;
+  }
   ctx.restore();
 }
 
@@ -1117,6 +1260,7 @@ function render() {
   // --- screen space: HUD overlays pinned to the viewport ---
   drawBattery();
   drawHull();
+  drawUpgradePanel();
   drawMinimap();
   hud.textContent = hudText();
 }
@@ -1139,16 +1283,18 @@ function hudText() {
   const hold = "cargo " + ship.cargo + "  prisoners " + ship.prisoners +
     (ship.towed ? "  +ore in tow" : "");
   const sector = (1 + Math.floor(ship.x / CELL)) + "," + (1 + Math.floor(ship.y / CELL));
-  return "SPACE VIKINGS — raid the lanes    sector " + sector + " of " + GRID + "×" + GRID +
-      "    SCORE " + ship.score + "\n" +
-    "fly: ←/→ ↑ thrust  ↓ shield    combat: A/D cycle  Q nearest  W laser  S torpedo    loot: X tractor\n" +
+  const flash = upgradeFlash > 0
+    ? "    ▲ " + (UPGRADES[upgradeFlashKey] ? UPGRADES[upgradeFlashKey].label : "") + " UPGRADED"
+    : (deliveryFlash > 0 ? "    ✓ DELIVERED  +" + deliveryGain : "");
+  return "SPACE VIKINGS — " + shipRank() + "    sector " + sector + " of " + GRID + "×" + GRID +
+      "    SCORE " + ship.score + "   credits " + ship.credits + "\n" +
+    "fly: ←/→ ↑ thrust  ↓ shield    combat: A/D cycle  Q nearest  W laser  S torpedo    loot: X tractor    upgrade: 1-4\n" +
     "target: " + lockLabel() + "\n" +
     "hull: " + Math.round(ship.hull) + "/" + TUNING.hullMax +
       (ship.repairing ? " ⚕ REPAIRING" : "") +
       "   hold — " + hold + "   beam: " + beam + "\n" +
     "delivered — ore " + d.ore + "  cargo " + d.cargo + "  prisoners " + d.prisoners +
-      (ship.deaths ? "   (deaths " + ship.deaths + ")" : "") +
-      (deliveryFlash > 0 ? "    ✓ DELIVERED  +" + deliveryGain : "");
+      (ship.deaths ? "   (deaths " + ship.deaths + ")" : "") + flash;
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,6 +1324,10 @@ globalThis.__game = {
   toggleTractor, targetClosestHostile, stations, spawnStations,
   spawnTransport, spawnPolice, spawnPod, spawnCargo, setAutoSpawn,
   camera, updateCamera, WORLD: { w: WORLD_W, h: WORLD_H, cell: CELL, grid: GRID },
+  // progression
+  UPGRADES, upgradeCost, upLevel, buyUpgrade, buyUpgradeSlot, shipRank,
+  effThrust, effMaxSpeed, effLaserDamage, effTorpedoDamage,
+  effRepairRate, effHullRegen, effBatteryMax, effShieldHitDrain,
 };
 </script>
 </body>

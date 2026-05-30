@@ -43,6 +43,11 @@ const {
   spawnTransport, spawnPolice, spawnPod, spawnCargo, setAutoSpawn,
 } = game;
 const WORLD = game.WORLD;
+const {
+  UPGRADES, upgradeCost, upLevel, buyUpgrade, buyUpgradeSlot, shipRank,
+  effThrust, effMaxSpeed, effLaserDamage, effTorpedoDamage,
+  effRepairRate, effHullRegen, effBatteryMax, effShieldHitDrain,
+} = game;
 
 // Keep the field deterministic across the suite — no surprise transports
 // drifting in from the auto-spawner while we sim seconds at a time.
@@ -420,6 +425,136 @@ cycleTarget(1);                            // lock the rock
 ok(getTarget() === onlyRock, "rock locked");
 targetClosestHostile();                    // no hostiles around
 ok(getTarget() === onlyRock, "lock unchanged when no hostiles present");
+
+// --- progression / upgrades ----------------------------------------------
+console.log("\nDelivered loot also grants spendable credits (alongside score):");
+resetShip(); clearKeys(); spawnTargets(); spawnStations(); setAutoSpawn(false);
+ship.cargo = 2; ship.prisoners = 1;
+ship.x = stations[0].x; ship.y = stations[0].y;
+sim(1 / 60);
+const earned = 2 * TUNING.scoreCargo + 1 * TUNING.scorePrisoner;
+ok(ship.credits === earned, `credits = points earned (${ship.credits})`);
+ok(ship.score === earned, "score earned the same amount");
+
+console.log("\nBuying an upgrade spends credits and raises the level:");
+resetShip(); clearKeys();
+ship.credits = 1000;
+const w0Cost = upgradeCost("weapon", 0);
+ok(upLevel("weapon") === 0, "weapon starts at level 0");
+ok(buyUpgrade("weapon") === true, "purchase succeeds when affordable");
+ok(upLevel("weapon") === 1, "weapon now level 1");
+ok(ship.credits === 1000 - w0Cost, `credits debited by cost (${w0Cost})`);
+
+console.log("\nCan't buy what you can't afford:");
+resetShip(); clearKeys();
+ship.credits = 10;                          // far below any cost
+ok(buyUpgrade("engine") === false, "purchase fails when too poor");
+ok(upLevel("engine") === 0, "engine level unchanged");
+ok(ship.credits === 10, "credits untouched on failed purchase");
+
+console.log("\nUpgrade costs escalate per level and cap at max:");
+resetShip(); clearKeys();
+ship.credits = 1e9;                         // buy out a whole track
+const track = UPGRADES.weapon;
+let prevCost = 0;
+for (let i = 0; i < track.max; i++) {
+  const c = upgradeCost("weapon", i);
+  ok(c > prevCost, `level ${i}→${i + 1} costs more than the last (${c})`);
+  prevCost = c;
+  ok(buyUpgrade("weapon") === true, `bought weapon level ${i + 1}`);
+}
+ok(upLevel("weapon") === track.max, "weapon fully maxed");
+ok(buyUpgrade("weapon") === false, "can't buy past max even when rich");
+
+console.log("\nWeapon upgrade increases laser & torpedo damage:");
+resetShip(); clearKeys();
+const baseLaser = effLaserDamage(), baseTorp = effTorpedoDamage();
+approx(baseLaser, TUNING.laserDamage, 0.001, "base laser = TUNING at level 0");
+ship.credits = 1e9; buyUpgrade("weapon");
+ok(effLaserDamage() > baseLaser, `laser damage rose (${baseLaser}→${effLaserDamage().toFixed(0)})`);
+ok(effTorpedoDamage() > baseTorp, `torpedo damage rose (${baseTorp}→${effTorpedoDamage().toFixed(0)})`);
+
+console.log("\nUpgraded laser actually kills faster in the live sim:");
+function shotsToKill() {                       // same fixed-HP rock each time
+  targets.length = 0;
+  const rock = { kind: "asteroid", x: 5000, y: 5000, r: 20, hp: 120, maxHp: 120,
+    alive: true, angle: 0, spin: 0, shape: [] };
+  targets.push(rock);
+  cycleTarget(1);
+  let n = 0;
+  while (rock.alive && n < 200) { fireLaser(); n++; }
+  return n;
+}
+resetShip(); clearKeys(); setAutoSpawn(false);
+const shotsBase = shotsToKill();
+resetShip(); clearKeys();
+ship.credits = 1e9; buyUpgrade("weapon"); buyUpgrade("weapon");   // +60% damage
+const shotsUp = shotsToKill();
+ok(shotsUp < shotsBase, `upgraded laser needs fewer shots (${shotsUp} < ${shotsBase})`);
+
+console.log("\nEngine upgrade raises thrust and top speed:");
+resetShip(); clearKeys();
+const t0 = effThrust(), m0 = effMaxSpeed();
+ship.credits = 1e9; buyUpgrade("engine");
+ok(effThrust() > t0, `thrust rose (${t0}→${effThrust().toFixed(0)})`);
+ok(effMaxSpeed() > m0, `max speed rose (${m0}→${effMaxSpeed().toFixed(0)})`);
+
+console.log("\nShield upgrade adds battery capacity and cheaper hits:");
+resetShip(); clearKeys();
+const cap0 = effBatteryMax(), drain0 = effShieldHitDrain();
+approx(cap0, TUNING.batteryMax, 0.001, "base capacity = TUNING at level 0");
+ship.credits = 1e9; buyUpgrade("shield");
+ok(effBatteryMax() > cap0, `battery capacity rose (${cap0}→${effBatteryMax()})`);
+ok(effShieldHitDrain() < drain0, `shield hit costs less (${drain0}→${effShieldHitDrain()})`);
+
+console.log("\nUpgraded battery actually charges above the stock max in-sim:");
+resetShip(); clearKeys();
+ship.credits = 1e9; buyUpgrade("shield"); buyUpgrade("shield"); // +50 capacity
+ship.battery = 0;
+sim(120);                                    // plenty of time to top off
+ok(ship.battery > TUNING.batteryMax, `battery exceeds stock max (${ship.battery.toFixed(0)})`);
+approx(ship.battery, effBatteryMax(), 0.5, "battery clamps to upgraded capacity");
+
+console.log("\nRepair upgrade speeds dock repair and adds passive regen:");
+resetShip(); clearKeys();
+const repair0 = effRepairRate();
+ok(effHullRegen() === 0, "no passive regen at level 0");
+ship.credits = 1e9; buyUpgrade("repair");
+ok(effRepairRate() > repair0, `dock repair faster (${repair0}→${effRepairRate().toFixed(1)})`);
+ok(effHullRegen() > 0, "passive hull regen unlocked");
+// passive regen heals out in the field, away from any station
+resetShip(); clearKeys(); spawnStations();
+ship.credits = 1e9; buyUpgrade("repair"); buyUpgrade("repair");
+ship.x = 5; ship.y = 5;                       // nowhere near a station
+ship.hull = 40;
+sim(2.0);
+ok(ship.hull > 40, `hull regenerated in the field (${ship.hull.toFixed(1)})`);
+ok(ship.repairing === false, "not flagged as docked-repairing");
+
+console.log("\nUpgrades & credits survive death; full reset wipes them:");
+resetShip(); clearKeys();
+ship.credits = 500; buyUpgrade("weapon");
+const creditsBefore = ship.credits, lvlBefore = upLevel("weapon");
+killPlayer();
+ok(upLevel("weapon") === lvlBefore, "upgrade level persists through death");
+ok(ship.credits === creditsBefore, "credits persist through death");
+resetShip();
+ok(upLevel("weapon") === 0, "full reset clears upgrades");
+ok(ship.credits === 0, "full reset clears credits");
+
+console.log("\nSlot keys (1-4) map to the right upgrade track:");
+resetShip(); clearKeys();
+ship.credits = 1e9;
+buyUpgradeSlot(1); ok(upLevel("weapon") === 1, "slot 1 buys weapons");
+buyUpgradeSlot(2); ok(upLevel("engine") === 1, "slot 2 buys engines");
+buyUpgradeSlot(3); ok(upLevel("shield") === 1, "slot 3 buys shields");
+buyUpgradeSlot(4); ok(upLevel("repair") === 1, "slot 4 buys repair");
+
+console.log("\nViking rank climbs with lifetime score:");
+resetShip(); clearKeys();
+const rank0 = shipRank();
+ship.score = 100000;
+ok(shipRank() !== rank0, `rank advanced from "${rank0}" to "${shipRank()}"`);
 
 console.log(`\n${fail === 0 ? "ALL PASS" : "FAILURES"}: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
